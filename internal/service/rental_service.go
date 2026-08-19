@@ -98,9 +98,13 @@ func (s *RentalService) Create(in CreateRentalInput) (domain.Rental, error) {
 
 	row, err := rowOf(r)
 	if err != nil {
+		// 预占已成功但建单行序列化失败：回补库存，避免库存被无故占用。
+		_ = s.store.ReleaseProducts(seen)
 		return domain.Rental{}, err
 	}
 	if err := s.store.Upsert("rentals", row); err != nil {
+		// 预占已成功但租赁单落盘失败：回补库存，保证失败后库存与已建单数量一致。
+		_ = s.store.ReleaseProducts(seen)
 		return domain.Rental{}, err
 	}
 	return r, nil

@@ -176,54 +176,83 @@ func (s *JSONFileStore) Upsert(name string, row map[string]any) error {
 	return s.flushLocked()
 }
 
-// ReserveProducts 预占指定商品库存。
+// ReserveProducts 预占指定商品库存：校验与扣减在同一把写锁内完成，
+// 保证并发请求不会同时通过“最后一件”的库存检查并重复扣减。
+// requested 为各商品 ID -> 需要数量；任一校验失败则整体不修改库存。
 func (s *JSONFileStore) ReserveProducts(requested map[string]int) error {
 	if len(requested) == 0 {
 		return nil
 	}
 
-	s.mu.RLock()
-	snapshot := append([]map[string]any(nil), s.doc.Products...)
-	s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	updates := make(map[string]map[string]any, len(requested))
+	// 先在当前（持锁）快照上完成全部校验，任何一项不通过都立即返回，库存保持不变。
+	// updates 以商品在 Products 切片中的下标为键，便于校验通过后直接定位扣减。
+	updates := make(map[int]int, len(requested))
 	for id, quantity := range requested {
 		if quantity <= 0 {
 			return fmt.Errorf("reserve products: quantity for %s must be positive", id)
 		}
-		for _, product := range snapshot {
-			if product["id"] != id {
-				continue
+		idx := -1
+		for i, product := range s.doc.Products {
+			if product["id"] == id {
+				idx = i
+				break
 			}
-			stock, ok := product["stock"].(float64)
-			if !ok {
-				return fmt.Errorf("reserve products: invalid stock for %s", id)
-			}
-			if int(stock) < quantity {
-				return fmt.Errorf("insufficient stock for %s: need %d, have %d", id, quantity, int(stock))
-			}
-			updated := make(map[string]any, len(product))
-			for key, value := range product {
-				updated[key] = value
-			}
-			updated["stock"] = stock - float64(quantity)
-			updates[id] = updated
-			break
 		}
-		if _, ok := updates[id]; !ok {
+		if idx == -1 {
 			return fmt.Errorf("product not found: %s", id)
 		}
+		stock, ok := s.doc.Products[idx]["stock"].(float64)
+		if !ok {
+			return fmt.Errorf("reserve products: invalid stock for %s", id)
+		}
+		if int(stock) < quantity {
+			return fmt.Errorf("insufficient stock for %s: need %d, have %d", id, quantity, int(stock))
+		}
+		updates[idx] = quantity
+	}
+
+	// 全部校验通过后再统一扣减并落盘：确保“要么整单预占成功，要么库存原封不动”。
+	for idx, quantity := range updates {
+		row := cloneRow(s.doc.Products[idx])
+		stock, _ := row["stock"].(float64)
+		row["stock"] = stock - float64(quantity)
+		s.doc.Products[idx] = row
+	}
+	return s.flushLocked()
+}
+
+// ReleaseProducts 释放（回补）指定商品库存，用于建单后续写失败时的回滚。
+// 与 ReserveProducts 对称：在同一把写锁内按 ID 累加回补并落盘。
+func (s *JSONFileStore) ReleaseProducts(released map[string]int) error {
+	if len(released) == 0 {
+		return nil
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for id, updated := range updates {
+
+	for id, quantity := range released {
+		if quantity <= 0 {
+			continue
+		}
+		idx := -1
 		for i, product := range s.doc.Products {
 			if product["id"] == id {
-				s.doc.Products[i] = updated
+				idx = i
 				break
 			}
 		}
+		if idx == -1 {
+			// 商品已不存在，无可回补；忽略以保持回滚幂等。
+			continue
+		}
+		row := cloneRow(s.doc.Products[idx])
+		stock, _ := row["stock"].(float64)
+		row["stock"] = stock + float64(quantity)
+		s.doc.Products[idx] = row
 	}
 	return s.flushLocked()
 }
