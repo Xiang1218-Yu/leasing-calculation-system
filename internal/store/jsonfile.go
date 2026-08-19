@@ -15,18 +15,18 @@ var ErrNotFound = errors.New("record not found")
 // JSONFileStore 基于单文件 JSON 的持久化存储。
 // 整库一把互斥锁 + 原子写文件，适用于中小规模本地服务。
 type JSONFileStore struct {
-	mu       sync.RWMutex
-	path     string
-	doc      *document
+	mu   sync.RWMutex
+	path string
+	doc  *document
 }
 
 // document 是落盘的根文档，包含所有集合。
 type document struct {
-	Users       []map[string]any `json:"users"`
-	Products    []map[string]any `json:"products"`
-	Rentals     []map[string]any `json:"rentals"`
+	Users        []map[string]any `json:"users"`
+	Products     []map[string]any `json:"products"`
+	Rentals      []map[string]any `json:"rentals"`
 	OverdueFines []map[string]any `json:"overdue_fines"`
-	Meta        map[string]any   `json:"meta"`
+	Meta         map[string]any   `json:"meta"`
 }
 
 // New 打开或创建一个 store。若文件不存在则初始化空库。
@@ -110,6 +110,14 @@ func collection(s *JSONFileStore, name string) []map[string]any {
 	}
 }
 
+func cloneRow(row map[string]any) map[string]any {
+	copy := make(map[string]any, len(row))
+	for key, value := range row {
+		copy[key] = value
+	}
+	return copy
+}
+
 func setCollection(s *JSONFileStore, name string, rows []map[string]any) {
 	switch name {
 	case "users":
@@ -129,7 +137,9 @@ func (s *JSONFileStore) List(name string) ([]map[string]any, error) {
 	defer s.mu.RUnlock()
 	src := collection(s, name)
 	out := make([]map[string]any, len(src))
-	copy(out, src)
+	for i, row := range src {
+		out[i] = cloneRow(row)
+	}
 	return out, nil
 }
 
@@ -139,11 +149,7 @@ func (s *JSONFileStore) FindByID(name, id string) (map[string]any, error) {
 	defer s.mu.RUnlock()
 	for _, r := range collection(s, name) {
 		if r["id"] == id {
-			cp := map[string]any{}
-			for k, v := range r {
-				cp[k] = v
-			}
-			return cp, nil
+			return cloneRow(r), nil
 		}
 	}
 	return nil, ErrNotFound
@@ -167,6 +173,58 @@ func (s *JSONFileStore) Upsert(name string, row map[string]any) error {
 	}
 	rows = append(rows, row)
 	setCollection(s, name, rows)
+	return s.flushLocked()
+}
+
+// ReserveProducts 预占指定商品库存。
+func (s *JSONFileStore) ReserveProducts(requested map[string]int) error {
+	if len(requested) == 0 {
+		return nil
+	}
+
+	s.mu.RLock()
+	snapshot := append([]map[string]any(nil), s.doc.Products...)
+	s.mu.RUnlock()
+
+	updates := make(map[string]map[string]any, len(requested))
+	for id, quantity := range requested {
+		if quantity <= 0 {
+			return fmt.Errorf("reserve products: quantity for %s must be positive", id)
+		}
+		for _, product := range snapshot {
+			if product["id"] != id {
+				continue
+			}
+			stock, ok := product["stock"].(float64)
+			if !ok {
+				return fmt.Errorf("reserve products: invalid stock for %s", id)
+			}
+			if int(stock) < quantity {
+				return fmt.Errorf("insufficient stock for %s: need %d, have %d", id, quantity, int(stock))
+			}
+			updated := make(map[string]any, len(product))
+			for key, value := range product {
+				updated[key] = value
+			}
+			updated["stock"] = stock - float64(quantity)
+			updates[id] = updated
+			break
+		}
+		if _, ok := updates[id]; !ok {
+			return fmt.Errorf("product not found: %s", id)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, updated := range updates {
+		for i, product := range s.doc.Products {
+			if product["id"] == id {
+				s.doc.Products[i] = updated
+				break
+			}
+		}
+	}
 	return s.flushLocked()
 }
 

@@ -66,11 +66,6 @@ func (s *RentalService) Create(in CreateRentalInput) (domain.Rental, error) {
 		}
 		seen[ln.ProductID] += ln.Quantity
 	}
-	for pid, qty := range seen {
-		if qty > products[pid].Stock {
-			return domain.Rental{}, fmt.Errorf("insufficient stock for %s: need %d, have %d", pid, qty, products[pid].Stock)
-		}
-	}
 
 	// 押金（按类型策略）与日租金合计。
 	deposit, err := domain.CalcRentalDeposit(in.Lines, products)
@@ -97,17 +92,8 @@ func (s *RentalService) Create(in CreateRentalInput) (domain.Rental, error) {
 		CreatedAt:       domain.FormatDate(s.clock.Now()),
 	}
 
-	// 扣库存。
-	for pid, qty := range seen {
-		p := products[pid]
-		p.Stock -= qty
-		row, err := rowOf(p)
-		if err != nil {
-			return domain.Rental{}, err
-		}
-		if err := s.store.Upsert("products", row); err != nil {
-			return domain.Rental{}, err
-		}
+	if err := s.store.ReserveProducts(seen); err != nil {
+		return domain.Rental{}, err
 	}
 
 	row, err := rowOf(r)
