@@ -228,6 +228,38 @@ func (s *JSONFileStore) ReserveProducts(requested map[string]int) error {
 	return s.flushLocked()
 }
 
+// ReleaseProducts 回补此前已经预占的商品库存。
+func (s *JSONFileStore) ReleaseProducts(released map[string]int) error {
+	if len(released) == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, quantity := range released {
+		if quantity <= 0 {
+			return fmt.Errorf("release products: quantity for %s must be positive", id)
+		}
+		found := false
+		for _, product := range s.doc.Products {
+			if product["id"] != id {
+				continue
+			}
+			stock, ok := product["stock"].(float64)
+			if !ok {
+				return fmt.Errorf("release products: invalid stock for %s", id)
+			}
+			product["stock"] = stock + float64(quantity)
+			found = true
+			break
+		}
+		if !found {
+			return fmt.Errorf("product not found: %s", id)
+		}
+	}
+	return s.flushLocked()
+}
+
 // Delete 按 id 删除一条。
 func (s *JSONFileStore) Delete(name, id string) error {
 	s.mu.Lock()

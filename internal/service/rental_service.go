@@ -8,15 +8,28 @@ import (
 	"github.com/tog/leasing-calculation-system/internal/store"
 )
 
+// rentalStore 抽象租赁流程所需的持久化操作，使建单失败时的库存回补能够进行可控验证。
+type rentalStore interface {
+	FindByID(string, string) (map[string]any, error)
+	List(string) ([]map[string]any, error)
+	Upsert(string, map[string]any) error
+	ReserveProducts(map[string]int) error
+	ReleaseProducts(map[string]int) error
+}
+
 // RentalService 负责租赁单生命周期：建单、计费、归还结算、逾期检查。
 type RentalService struct {
-	store *store.JSONFileStore
+	store rentalStore
 	ids   *IDGen
 	clock Clock
 	fine  *FineService
 }
 
 func NewRentalService(s *store.JSONFileStore, ids *IDGen, clock Clock, fine *FineService) *RentalService {
+	return newRentalService(s, ids, clock, fine)
+}
+
+func newRentalService(s rentalStore, ids *IDGen, clock Clock, fine *FineService) *RentalService {
 	return &RentalService{store: s, ids: ids, clock: clock, fine: fine}
 }
 
