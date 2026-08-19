@@ -101,6 +101,9 @@ func (s *RentalService) Create(in CreateRentalInput) (domain.Rental, error) {
 		return domain.Rental{}, err
 	}
 	if err := s.store.Upsert("rentals", row); err != nil {
+		if rollbackErr := s.store.ReleaseProducts(seen); rollbackErr != nil {
+			return domain.Rental{}, fmt.Errorf("save rental: %w; restore stock: %v", err, rollbackErr)
+		}
 		return domain.Rental{}, err
 	}
 	return r, nil

@@ -176,53 +176,71 @@ func (s *JSONFileStore) Upsert(name string, row map[string]any) error {
 	return s.flushLocked()
 }
 
-// ReserveProducts 预占指定商品库存。
+// ReserveProducts 在同一写锁内校验并预占指定商品库存。
 func (s *JSONFileStore) ReserveProducts(requested map[string]int) error {
 	if len(requested) == 0 {
 		return nil
 	}
 
-	s.mu.RLock()
-	snapshot := append([]map[string]any(nil), s.doc.Products...)
-	s.mu.RUnlock()
-
-	updates := make(map[string]map[string]any, len(requested))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	indexes := make(map[string]int, len(s.doc.Products))
+	for i, product := range s.doc.Products {
+		if id, ok := product["id"].(string); ok {
+			indexes[id] = i
+		}
+	}
 	for id, quantity := range requested {
 		if quantity <= 0 {
 			return fmt.Errorf("reserve products: quantity for %s must be positive", id)
 		}
-		for _, product := range snapshot {
+		index, ok := indexes[id]
+		if !ok {
+			return fmt.Errorf("product not found: %s", id)
+		}
+		stock, ok := s.doc.Products[index]["stock"].(float64)
+		if !ok {
+			return fmt.Errorf("reserve products: invalid stock for %s", id)
+		}
+		if int(stock) < quantity {
+			return fmt.Errorf("insufficient stock for %s: need %d, have %d", id, quantity, int(stock))
+		}
+	}
+	for id, quantity := range requested {
+		index := indexes[id]
+		product := s.doc.Products[index]
+		product["stock"] = product["stock"].(float64) - float64(quantity)
+	}
+	return s.flushLocked()
+}
+
+// ReleaseProducts 回补此前已经预占的商品库存。
+func (s *JSONFileStore) ReleaseProducts(released map[string]int) error {
+	if len(released) == 0 {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for id, quantity := range released {
+		if quantity <= 0 {
+			return fmt.Errorf("release products: quantity for %s must be positive", id)
+		}
+		found := false
+		for _, product := range s.doc.Products {
 			if product["id"] != id {
 				continue
 			}
 			stock, ok := product["stock"].(float64)
 			if !ok {
-				return fmt.Errorf("reserve products: invalid stock for %s", id)
+				return fmt.Errorf("release products: invalid stock for %s", id)
 			}
-			if int(stock) < quantity {
-				return fmt.Errorf("insufficient stock for %s: need %d, have %d", id, quantity, int(stock))
-			}
-			updated := make(map[string]any, len(product))
-			for key, value := range product {
-				updated[key] = value
-			}
-			updated["stock"] = stock - float64(quantity)
-			updates[id] = updated
+			product["stock"] = stock + float64(quantity)
+			found = true
 			break
 		}
-		if _, ok := updates[id]; !ok {
+		if !found {
 			return fmt.Errorf("product not found: %s", id)
-		}
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for id, updated := range updates {
-		for i, product := range s.doc.Products {
-			if product["id"] == id {
-				s.doc.Products[i] = updated
-				break
-			}
 		}
 	}
 	return s.flushLocked()
