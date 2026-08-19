@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"sync"
 
 	"github.com/shopspring/decimal"
 	"github.com/tog/leasing-calculation-system/internal/domain"
@@ -10,10 +11,11 @@ import (
 
 // RentalService 负责租赁单生命周期：建单、计费、归还结算、逾期检查。
 type RentalService struct {
-	store *store.JSONFileStore
-	ids   *IDGen
-	clock Clock
-	fine  *FineService
+	store     *store.JSONFileStore
+	ids       *IDGen
+	clock     Clock
+	fine      *FineService
+	overdueMu sync.Mutex
 }
 
 func NewRentalService(s *store.JSONFileStore, ids *IDGen, clock Clock, fine *FineService) *RentalService {
@@ -171,12 +173,24 @@ func (s *RentalService) RentalCharge(r domain.Rental, asOf string) (charge decim
 // CheckOverdue 检查租赁单是否逾期，并触发罚金单生成与押金扣除。
 // asOf 为检查基准日，通常为今天。
 func (s *RentalService) CheckOverdue(rentalID, asOf string) (domain.Rental, *domain.OverageFine, error) {
+	s.overdueMu.Lock()
+	defer s.overdueMu.Unlock()
+
 	r, err := s.Get(rentalID)
 	if err != nil {
 		return domain.Rental{}, nil, err
 	}
 	if r.Status != domain.RentalStatusActive {
 		return r, nil, nil
+	}
+	if r.OverageFineID == "" {
+		existing, found, findErr := s.fine.FindForRental(r.ID)
+		if findErr != nil {
+			return domain.Rental{}, nil, findErr
+		}
+		if found {
+			r.OverageFineID = existing.ID
+		}
 	}
 	fine, overdue, err := s.fine.GenerateForRental(r, asOf)
 	if err != nil {

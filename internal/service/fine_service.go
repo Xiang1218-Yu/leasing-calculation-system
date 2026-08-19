@@ -53,20 +53,21 @@ func (f *FineService) GenerateForRental(r domain.Rental, asOf string) (domain.Ov
 	}
 	amount := daily.Mul(decimal.NewFromInt(int64(overdue))).Mul(f.FineRate)
 
-	// 复用已有罚金单或新建。
-	if r.OverageFineID != "" {
-		existing, err := f.Get(r.OverageFineID)
-		if err == nil {
-			existing.OverdueDays = overdue
-			existing.FineRate = f.FineRate.String()
-			existing.Amount = amount.StringFixed(2)
-			existing.ToDate = asOf
-			existing.Status = domain.FineStatusPending
-			if err := f.save(existing); err != nil {
-				return domain.OverageFine{}, false, err
-			}
-			return existing, true, nil
+	// 优先复用已关联或已落盘的罚金单，避免租赁记录短暂未回写时重复建单。
+	existing, found, err := f.FindForRental(r.ID, r.OverageFineID)
+	if err != nil {
+		return domain.OverageFine{}, false, err
+	}
+	if found {
+		existing.OverdueDays = overdue
+		existing.FineRate = f.FineRate.String()
+		existing.Amount = amount.StringFixed(2)
+		existing.ToDate = asOf
+		existing.Status = domain.FineStatusPending
+		if err := f.save(existing); err != nil {
+			return domain.OverageFine{}, false, err
 		}
+		return existing, true, nil
 	}
 
 	fromDate, _ := domain.ParseDate(r.DueDate)
@@ -88,6 +89,29 @@ func (f *FineService) GenerateForRental(r domain.Rental, asOf string) (domain.Ov
 		return domain.OverageFine{}, false, err
 	}
 	return fine, true, nil
+}
+
+// FindForRental 查找租赁单当前关联的罚金；关联尚未回写时按 RentalID 兜底复用。
+func (f *FineService) FindForRental(rentalID string, preferredID ...string) (domain.OverageFine, bool, error) {
+	if len(preferredID) > 0 && preferredID[0] != "" {
+		fine, err := f.Get(preferredID[0])
+		if err == nil {
+			return fine, true, nil
+		}
+		if err != store.ErrNotFound {
+			return domain.OverageFine{}, false, err
+		}
+	}
+	fines, err := f.List()
+	if err != nil {
+		return domain.OverageFine{}, false, err
+	}
+	for _, fine := range fines {
+		if fine.RentalID == rentalID && fine.Status != domain.FineStatusVoid {
+			return fine, true, nil
+		}
+	}
+	return domain.OverageFine{}, false, nil
 }
 
 // DeductFromDeposit 从指定租赁单的押金中扣除罚金。
